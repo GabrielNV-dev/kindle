@@ -12,6 +12,7 @@
   <p><button>Entrar</button></p>
 </form>
 <div id="app" style="display:none">
+  <p><button id="out">Sair</button></p>
   <p><button id="audio">Ligar (áudio)</button> <button id="video">Ligar (vídeo)</button></p>
   <p id="ring" style="display:none"><b id="who"></b> <button id="yes">Atender</button> <button id="no">Recusar</button></p>
   <p id="on" style="display:none"><button id="off">Desligar</button></p>
@@ -23,65 +24,136 @@
 <p id="info"></p>
 <script>
 // JavaScript antigo (ES5) de propósito, para abrir no navegador do Kindle.
-var token = "", me = "", since = 0, timer, busy = false;
-var call = null, ice = [], pc = null, stream = null, callId = null, starting = false;
+var KEY = "AIzaSyAHIuFJraKDiy-o5F6VQ--4cVcmKEuVyx8";
+var ROOT = "projects/appmsg-e557e/databases/(default)/documents";
+var DB = "https://firestore.googleapis.com/v1/" + ROOT;
+var DOMAIN = "@papo.example";
+// Para chamadas entre redes diferentes (4G etc.), adicione um servidor TURN aqui.
+var ICE = [{ urls: "stun:stun.l.google.com:19302" }];
+var START = "1970-01-01T00:00:00Z";
+
+var token = "", refresh = "", expires = 0, me = "", since = START, timer, busy = false, session = 0;
+var call = null, pc = null, stream = null, callId = null, starting = false, ringTimer, seen = {};
 function el(i) { return document.getElementById(i); }
 function show(i, v) { el(i).style.display = v ? "" : "none"; }
 function info(t) { el("info").textContent = t || ""; }
-try { token = localStorage.token || ""; me = localStorage.me || ""; } catch (e) {}
+try { refresh = localStorage.refresh || ""; me = localStorage.me || ""; } catch (e) {}
+function save() { try { localStorage.refresh = refresh; localStorage.me = me; } catch (e) {} }
 
-function post(url, data, ok, fail) {
+function http(method, url, body, type, done) {
   var x = new XMLHttpRequest();
-  data.token = token; data.since = since;
-  x.open("POST", url);
+  x.open(method, url);
   x.timeout = 15000;
+  if (body) x.setRequestHeader("Content-Type", type || "application/json");
+  if (token && url.indexOf(DB) === 0) x.setRequestHeader("Authorization", "Bearer " + token);
   x.onreadystatechange = function () {
     if (x.readyState !== 4) return;
     var r = null;
     try { r = JSON.parse(x.responseText); } catch (e) {}
-    if (x.status === 200 && r) { if (r.msgs) update(r); if (ok) ok(r); return; }
-    if (x.status === 401) logout();
-    info(r ? r.error : "Sem conexão.");
-    if (fail) fail();
+    done(x.status, r);
   };
-  x.send(JSON.stringify(data));
+  x.send(body || null);
+}
+
+// Renova o token do Firebase quando vence (dura 1 hora).
+function auth(ok, fail) {
+  if (token && Date.now() < expires) return ok();
+  var s = session;
+  http("POST", "https://securetoken.googleapis.com/v1/token?key=" + KEY,
+    "grant_type=refresh_token&refresh_token=" + encodeURIComponent(refresh),
+    "application/x-www-form-urlencoded", function (st, r) {
+      if (s !== session) return;
+      if (st === 200 && r) {
+        token = r.id_token; refresh = r.refresh_token;
+        expires = Date.now() + (r.expires_in - 60) * 1000;
+        save(); return ok();
+      }
+      if (st === 400) { logout(); info("Entre de novo."); } else info("Sem conexão.");
+      if (fail) fail();
+    });
+}
+
+function db(method, path, body, ok, fail) {
+  auth(function () {
+    var s = session;
+    http(method, DB + path, body && JSON.stringify(body), null, function (st, r) {
+      if (s !== session) return;
+      if (st === 200) { if (ok) ok(r); return; }
+      if (st === 404 && method === "GET") { if (ok) ok(null); return; }
+      if (st === 401) expires = 0;
+      info(st === 403 ? "Sem permissão. Publique as regras do Firestore." :
+        st === 429 ? "Limite do Firebase atingido." :
+        st === 409 || st === 400 ? "A chamada mudou. Tente de novo." : "Sem conexão.");
+      if (fail) fail();
+    });
+  }, fail);
 }
 
 function logout() {
-  token = ""; since = 0; clearTimeout(timer); stopCall();
+  session++;
+  token = refresh = me = ""; expires = 0; since = START; busy = false; call = null; seen = {};
+  save(); clearTimeout(timer); stopCall();
   el("list").innerHTML = "";
-  show("app", false); show("login", true);
+  show("ring", false); show("app", false); show("login", true);
 }
 function enter() { show("login", false); show("app", true); poll(); }
+
 function poll() {
   clearTimeout(timer);
-  if (!token || busy) return;
+  if (!refresh || busy) return;
   busy = true;
-  function next() { busy = false; if (token) timer = setTimeout(poll, 3000); }
-  post("/poll", {}, next, next);
+  function next() { busy = false; if (refresh) timer = setTimeout(poll, document.hidden ? 15000 : 5000); }
+  db("POST", "/kindle/chat:runQuery", { structuredQuery: {
+    from: [{ collectionId: "msgs" }],
+    where: { fieldFilter: { field: { fieldPath: "at" }, op: "GREATER_THAN", value: { timestampValue: since } } },
+    orderBy: [{ field: { fieldPath: "at" }, direction: "DESCENDING" }],
+    limit: 50
+  } }, function (rows) {
+    addMessages(rows || []);
+    var asked = callId;
+    db("GET", "/kindle/call", null, function (d) {
+      if (asked === callId) updateCall(d ? JSON.parse(d.fields.data.stringValue) : null);
+      next();
+    }, next);
+  }, next);
 }
 
-function update(r) {
-  if (!token) return;
-  var i, m, p;
-  for (i = 0; i < r.msgs.length; i++) {
-    m = r.msgs[i];
-    if (m.id <= since) continue;
-    since = m.id;
+function addMessages(rows) {
+  var i, d, f, p;
+  for (i = rows.length - 1; i >= 0; i--) {
+    d = rows[i].document;
+    if (!d || seen[d.name]) continue;
+    seen[d.name] = true;
+    f = d.fields;
+    since = f.at.timestampValue;
     p = document.createElement("p");
-    p.textContent = m.from + ": " + m.text;
+    p.textContent = f.from.stringValue + ": " + f.text.stringValue;
     el("list").appendChild(p);
     el("text").scrollIntoView(false);
   }
-  call = r.call; ice = r.ice;
+}
+
+function updateCall(c) {
+  call = c;
   if (callId && (!call || call.id !== callId)) { stopCall(); info("Chamada encerrada."); }
-  if (pc && call && call.id === callId && call.from === me && call.answer && !pc.remoteDescription) {
-    pc.setRemoteDescription(call.answer).catch(callError);
+  if (pc && call && call.id === callId && call.from === me && call.answer) {
+    clearTimeout(ringTimer);
+    if (!pc.remoteDescription) { info(""); pc.setRemoteDescription(call.answer).catch(callError); }
   }
   var ringing = call && !call.answer && call.from !== me && !pc && !starting;
   show("ring", ringing);
   if (ringing) el("who").textContent = call.from + " está ligando (" + (call.video ? "vídeo" : "áudio") + ")";
   show("on", !!pc || (!!call && !ringing));
+}
+
+// Só grava se a chamada ainda existir (ou ainda não existir, para uma nova).
+function putCall(c, exists, ok) {
+  db("PATCH", "/kindle/call?currentDocument.exists=" + exists,
+    { fields: { data: { stringValue: JSON.stringify(c) } } }, ok, stopCall);
+}
+function endCall() {
+  stopCall(); call = null;
+  db("DELETE", "/kindle/call");
 }
 
 // Prepara microfone/câmera e devolve a conexão já com os endereços de rede.
@@ -91,9 +163,11 @@ function connect(video, description, done) {
     return;
   }
   starting = true;
+  var s0 = session;
   navigator.mediaDevices.getUserMedia({ audio: true, video: video }).then(function (s) {
+    if (s0 !== session || !starting) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
     stream = s;
-    pc = new RTCPeerConnection({ iceServers: ice });
+    pc = new RTCPeerConnection({ iceServers: ICE });
     s.getTracks().forEach(function (t) { pc.addTrack(t, s); });
     pc.ontrack = function (e) { el("remote").srcObject = e.streams[0]; el("remote").play(); };
     show("local", video); show("remote", true); show("on", true);
@@ -109,6 +183,7 @@ function connect(video, description, done) {
 }
 function callError(e) { stopCall(); info("Não deu para fazer a chamada: " + e.message); }
 function stopCall() {
+  clearTimeout(ringTimer);
   if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
   if (pc) pc.close();
   pc = stream = callId = null; starting = false;
@@ -126,37 +201,55 @@ function start(video) {
 
 el("audio").onclick = function () { start(false); };
 el("video").onclick = function () { start(true); };
+function start(video) {
+  if (pc || starting) return;
+  if (call) return info("Já existe uma chamada. Toque em Desligar.");
+  info("Ligando...");
+  connect(video, null, function (offer) {
+    var c = { id: String(Date.now()), from: me, video: video, offer: offer, answer: null };
+    putCall(c, false, function () {
+      call = c; callId = c.id; starting = false;
+      ringTimer = setTimeout(function () { endCall(); info("Ninguém atendeu."); }, 60000);
+    });
+  });
+}
 el("yes").onclick = function () {
-  if (starting) return;
+  if (starting || !call) return;
   var c = call;
   show("ring", false);
   connect(c.video, c.offer, function (answer) {
-    callId = c.id;
-    post("/answer", { id: c.id, answer: answer }, function () { starting = false; }, stopCall);
+    c.answer = answer;
+    putCall(c, true, function () { callId = c.id; starting = false; });
   });
 };
-el("no").onclick = function () { post("/hangup", { id: call.id }); };
-el("off").onclick = function () {
-  var id = callId || (call && call.id);
-  stopCall(); info("");
-  if (id) post("/hangup", { id: id });
-};
+el("no").onclick = function () { show("ring", false); endCall(); };
+el("off").onclick = function () { info(""); endCall(); show("on", false); };
+el("out").onclick = function () { if (pc) endCall(); logout(); info(""); };
 el("login").onsubmit = function () {
-  info("");
-  post("/login", { user: el("user").value, pass: el("pass").value }, function (r) {
-    token = r.token; me = r.user; el("pass").value = "";
-    try { localStorage.token = token; localStorage.me = me; } catch (e) {}
-    enter();
-  });
+  var user = el("user").value.trim().toLowerCase();
+  info("Entrando...");
+  http("POST", "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + KEY,
+    JSON.stringify({ email: user + DOMAIN, password: el("pass").value, returnSecureToken: true }), null,
+    function (st, r) {
+      if (st !== 200 || !r) return info(st === 400 ? "Usuário ou senha errados." : "Sem conexão.");
+      token = r.idToken; refresh = r.refreshToken; me = user;
+      expires = Date.now() + (r.expiresIn - 60) * 1000;
+      el("pass").value = ""; info(""); save(); enter();
+    });
   return false;
 };
 el("send").onsubmit = function () {
-  var t = el("text").value;
+  var t = el("text").value.trim().slice(0, 1000);
+  if (!t) return false;
   el("text").value = "";
-  if (t) post("/msg", { text: t }, null, function () { el("text").value = t; });
+  var name = ROOT + "/kindle/chat/msgs/" + Date.now() + "-" + me;
+  db("POST", ":commit", { writes: [{
+    update: { name: name, fields: { from: { stringValue: me }, text: { stringValue: t } } },
+    updateTransforms: [{ fieldPath: "at", setToServerValue: "REQUEST_TIME" }]
+  }] }, null, function () { el("text").value = t; });
   return false;
 };
-if (token) enter();
+if (refresh) enter();
 </script>
 </body>
 </html>
