@@ -9,7 +9,7 @@
 <form id="login">
   <p>Usuário<br><input id="user" autocapitalize="off" autocorrect="off"></p>
   <p>Senha<br><input id="pass" type="password"></p>
-  <p><button>Entrar</button></p>
+  <p><button>Entrar</button> <button type="button" id="signup">Criar conta</button></p>
 </form>
 <div id="app" style="display:none">
   <p><button id="out">Sair</button></p>
@@ -190,15 +190,6 @@ function stopCall() {
   el("remote").srcObject = el("local").srcObject = null;
   show("remote", false); show("local", false); show("on", false);
 }
-function start(video) {
-  if (pc || starting) return;
-  if (call) return info("Já existe uma chamada. Toque em Desligar.");
-  info("Ligando...");
-  connect(video, null, function (offer) {
-    post("/call", { video: video, offer: offer }, function (r) { callId = r.call.id; starting = false; }, stopCall);
-  });
-}
-
 el("audio").onclick = function () { start(false); };
 el("video").onclick = function () { start(true); };
 function start(video) {
@@ -225,19 +216,31 @@ el("yes").onclick = function () {
 el("no").onclick = function () { show("ring", false); endCall(); };
 el("off").onclick = function () { info(""); endCall(); show("on", false); };
 el("out").onclick = function () { if (pc) endCall(); logout(); info(""); };
-el("login").onsubmit = function () {
-  var user = el("user").value.trim().toLowerCase();
-  info("Entrando...");
-  http("POST", "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + KEY,
-    JSON.stringify({ email: user + DOMAIN, password: el("pass").value, returnSecureToken: true }), null,
+// Entrar e criar conta usam o mesmo formulário e a mesma função.
+function sign(create) {
+  var user = el("user").value.trim().toLowerCase(), pass = el("pass").value;
+  if (!user || !pass) return info("Preencha usuário e senha.");
+  if (create) {
+    if (!/^[a-z0-9_]{3,20}$/.test(user)) return info("Usuário: 3 a 20 letras minúsculas, números ou _.");
+    if (pass.length < 6) return info("A senha precisa ter pelo menos 6 caracteres.");
+  }
+  info(create ? "Criando conta..." : "Entrando...");
+  http("POST", "https://identitytoolkit.googleapis.com/v1/accounts:" + (create ? "signUp" : "signInWithPassword") + "?key=" + KEY,
+    JSON.stringify({ email: user + DOMAIN, password: pass, returnSecureToken: true }), null,
     function (st, r) {
-      if (st !== 200 || !r) return info(st === 400 ? "Usuário ou senha errados." : "Sem conexão.");
+      if (st !== 200 || !r) {
+        var m = r && r.error && r.error.message || "";
+        if (create && m.indexOf("EMAIL_EXISTS") === 0) return info("Esse usuário já existe. Escolha outro ou toque em Entrar.");
+        if (create && m.indexOf("WEAK_PASSWORD") === 0) return info("A senha precisa ter pelo menos 6 caracteres.");
+        return info(st === 400 ? (create ? "Não deu para criar a conta." : "Usuário ou senha errados.") : "Sem conexão.");
+      }
       token = r.idToken; refresh = r.refreshToken; me = user;
       expires = Date.now() + (r.expiresIn - 60) * 1000;
       el("pass").value = ""; info(""); save(); enter();
     });
-  return false;
-};
+}
+el("login").onsubmit = function () { sign(false); return false; };
+el("signup").onclick = function () { sign(true); };
 el("send").onsubmit = function () {
   var t = el("text").value.trim().slice(0, 1000);
   if (!t) return false;
