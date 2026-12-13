@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Papo</title>
+</head>
+<body>
+<form id="login">
+  <p>Usuário<br><input id="user" autocapitalize="off" autocorrect="off"></p>
+  <p>Senha<br><input id="pass" type="password"></p>
+  <p><button>Entrar</button></p>
+</form>
+<div id="app" style="display:none">
+  <p><button id="audio">Ligar (áudio)</button> <button id="video">Ligar (vídeo)</button></p>
+  <p id="ring" style="display:none"><b id="who"></b> <button id="yes">Atender</button> <button id="no">Recusar</button></p>
+  <p id="on" style="display:none"><button id="off">Desligar</button></p>
+  <video id="remote" autoplay playsinline width="100%" style="display:none"></video>
+  <video id="local" autoplay playsinline muted width="30%" style="display:none"></video>
+  <div id="list"></div>
+  <form id="send"><input id="text" autocomplete="off"> <button>Enviar</button></form>
+</div>
+<p id="info"></p>
+<script>
+// JavaScript antigo (ES5) de propósito, para abrir no navegador do Kindle.
+var token = "", me = "", since = 0, timer, busy = false;
+var call = null, ice = [], pc = null, stream = null, callId = null, starting = false;
+function el(i) { return document.getElementById(i); }
+function show(i, v) { el(i).style.display = v ? "" : "none"; }
+function info(t) { el("info").textContent = t || ""; }
+try { token = localStorage.token || ""; me = localStorage.me || ""; } catch (e) {}
+
+function post(url, data, ok, fail) {
+  var x = new XMLHttpRequest();
+  data.token = token; data.since = since;
+  x.open("POST", url);
+  x.timeout = 15000;
+  x.onreadystatechange = function () {
+    if (x.readyState !== 4) return;
+    var r = null;
+    try { r = JSON.parse(x.responseText); } catch (e) {}
+    if (x.status === 200 && r) { if (r.msgs) update(r); if (ok) ok(r); return; }
+    if (x.status === 401) logout();
+    info(r ? r.error : "Sem conexão.");
+    if (fail) fail();
+  };
+  x.send(JSON.stringify(data));
+}
+
+function logout() {
+  token = ""; since = 0; clearTimeout(timer); stopCall();
+  el("list").innerHTML = "";
+  show("app", false); show("login", true);
+}
+function enter() { show("login", false); show("app", true); poll(); }
+function poll() {
+  clearTimeout(timer);
+  if (!token || busy) return;
+  busy = true;
+  function next() { busy = false; if (token) timer = setTimeout(poll, 3000); }
+  post("/poll", {}, next, next);
+}
+
+function update(r) {
+  if (!token) return;
+  var i, m, p;
+  for (i = 0; i < r.msgs.length; i++) {
+    m = r.msgs[i];
+    if (m.id <= since) continue;
+    since = m.id;
+    p = document.createElement("p");
+    p.textContent = m.from + ": " + m.text;
+    el("list").appendChild(p);
+    el("text").scrollIntoView(false);
+  }
+  call = r.call; ice = r.ice;
+  if (callId && (!call || call.id !== callId)) { stopCall(); info("Chamada encerrada."); }
+  if (pc && call && call.id === callId && call.from === me && call.answer && !pc.remoteDescription) {
+    pc.setRemoteDescription(call.answer).catch(callError);
+  }
+  var ringing = call && !call.answer && call.from !== me && !pc && !starting;
+  show("ring", ringing);
+  if (ringing) el("who").textContent = call.from + " está ligando (" + (call.video ? "vídeo" : "áudio") + ")";
+  show("on", !!pc || (!!call && !ringing));
+}
+
+// Prepara microfone/câmera e devolve a conexão já com os endereços de rede.
+function connect(video, description, done) {
+  if (!window.RTCPeerConnection || !navigator.mediaDevices) {
+    info("Este aparelho ou navegador não faz chamadas. O texto funciona normalmente.");
+    return;
+  }
+  starting = true;
+  navigator.mediaDevices.getUserMedia({ audio: true, video: video }).then(function (s) {
+    stream = s;
+    pc = new RTCPeerConnection({ iceServers: ice });
+    s.getTracks().forEach(function (t) { pc.addTrack(t, s); });
+    pc.ontrack = function (e) { el("remote").srcObject = e.streams[0]; el("remote").play(); };
+    show("local", video); show("remote", true); show("on", true);
+    if (video) el("local").srcObject = s;
+    var p = description ? pc.setRemoteDescription(description).then(function () { return pc.createAnswer(); }) : pc.createOffer();
+    return p.then(function (d) { return pc.setLocalDescription(d); }).then(function () {
+      var sent = false, conn = pc;
+      function go() { if (!sent && pc === conn) { sent = true; done(conn.localDescription); } }
+      conn.onicegatheringstatechange = function () { if (conn.iceGatheringState === "complete") go(); };
+      if (conn.iceGatheringState === "complete") go(); else setTimeout(go, 3000);
+    });
+  }).catch(callError);
+}
+function callError(e) { stopCall(); info("Não deu para fazer a chamada: " + e.message); }
+function stopCall() {
+  if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+  if (pc) pc.close();
+  pc = stream = callId = null; starting = false;
+  el("remote").srcObject = el("local").srcObject = null;
+  show("remote", false); show("local", false); show("on", false);
+}
+function start(video) {
+  if (pc || starting) return;
+  if (call) return info("Já existe uma chamada. Toque em Desligar.");
+  info("Ligando...");
+  connect(video, null, function (offer) {
+    post("/call", { video: video, offer: offer }, function (r) { callId = r.call.id; starting = false; }, stopCall);
+  });
+}
+
+el("audio").onclick = function () { start(false); };
+el("video").onclick = function () { start(true); };
+el("yes").onclick = function () {
+  if (starting) return;
+  var c = call;
+  show("ring", false);
+  connect(c.video, c.offer, function (answer) {
+    callId = c.id;
+    post("/answer", { id: c.id, answer: answer }, function () { starting = false; }, stopCall);
+  });
+};
+el("no").onclick = function () { post("/hangup", { id: call.id }); };
+el("off").onclick = function () {
+  var id = callId || (call && call.id);
+  stopCall(); info("");
+  if (id) post("/hangup", { id: id });
+};
+el("login").onsubmit = function () {
+  info("");
+  post("/login", { user: el("user").value, pass: el("pass").value }, function (r) {
+    token = r.token; me = r.user; el("pass").value = "";
+    try { localStorage.token = token; localStorage.me = me; } catch (e) {}
+    enter();
+  });
+  return false;
+};
+el("send").onsubmit = function () {
+  var t = el("text").value;
+  el("text").value = "";
+  if (t) post("/msg", { text: t }, null, function () { el("text").value = t; });
+  return false;
+};
+if (token) enter();
+</script>
+</body>
+</html>
