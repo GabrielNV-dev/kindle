@@ -19,7 +19,7 @@ input.ativo { border: 3px solid #000; }
 <form id="login">
   <p>Usuário<br><input id="user" autocapitalize="off" autocorrect="off"></p>
   <p>Senha<br><input id="pass" type="password"></p>
-  <p><button>Entrar</button> <button type="button" id="signup">Criar conta</button></p>
+  <p><button>Entrar</button></p>
 </form>
 <div id="app" style="display:none">
   <p><button id="out">Sair</button></p>
@@ -136,10 +136,9 @@ function hora(iso) {
   var m = /^(\d+)-(\d+)-(\d+)T(\d+):(\d+)/.exec(iso);
   if (!m) return "";
   var d = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5]));
-  // O Kindle costuma ter o fuso errado, então nele usa o horário de Brasília.
-  if (KINDLE) d = new Date(d.getTime() - 3 * 3600000 + d.getTimezoneOffset() * 60000);
+  d = new Date(d.getTime() - 3 * 3600000); // horário de Brasília (o fuso do Kindle costuma vir errado)
   function z(n) { return (n < 10 ? "0" : "") + n; }
-  return z(d.getDate()) + "/" + z(d.getMonth() + 1) + " " + z(d.getHours()) + ":" + z(d.getMinutes());
+  return z(d.getUTCDate()) + "/" + z(d.getUTCMonth() + 1) + " " + z(d.getUTCHours()) + ":" + z(d.getUTCMinutes());
 }
 
 // Mensagens apagadas "só para mim": a lista fica na conta do usuário (Firestore),
@@ -296,31 +295,20 @@ el("yes").onclick = function () {
 el("no").onclick = function () { show("ring", false); endCall(); };
 el("off").onclick = function () { info(""); endCall(); show("on", false); };
 el("out").onclick = function () { if (pc) endCall(); logout(); info(""); };
-// Entrar e criar conta usam o mesmo formulário e a mesma função.
-function sign(create) {
+function sign() {
   var user = el("user").value.trim().toLowerCase(), pass = el("pass").value;
   if (!user || !pass) return info("Preencha usuário e senha.");
-  if (create) {
-    if (!/^[a-z0-9_]{3,20}$/.test(user)) return info("Usuário: 3 a 20 letras minúsculas, números ou _.");
-    if (pass.length < 6) return info("A senha precisa ter pelo menos 6 caracteres.");
-  }
-  info(create ? "Criando conta..." : "Entrando...");
-  http("POST", "https://identitytoolkit.googleapis.com/v1/accounts:" + (create ? "signUp" : "signInWithPassword") + "?key=" + KEY,
+  info("Entrando...");
+  http("POST", "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + KEY,
     JSON.stringify({ email: user + DOMAIN, password: pass, returnSecureToken: true }), null,
     function (st, r) {
-      if (st !== 200 || !r) {
-        var m = r && r.error && r.error.message || "";
-        if (create && m.indexOf("EMAIL_EXISTS") === 0) return info("Esse usuário já existe. Escolha outro ou toque em Entrar.");
-        if (create && m.indexOf("WEAK_PASSWORD") === 0) return info("A senha precisa ter pelo menos 6 caracteres.");
-        return info(st === 400 ? (create ? "Não deu para criar a conta." : "Usuário ou senha errados.") : "Sem conexão.");
-      }
+      if (st !== 200 || !r) return info(st === 400 ? "Usuário ou senha errados." : "Sem conexão.");
       token = r.idToken; refresh = r.refreshToken; me = user;
       expires = Date.now() + (r.expiresIn - 60) * 1000;
       el("pass").value = ""; info(""); save(); enter();
     });
 }
-el("login").onsubmit = function () { sign(false); return false; };
-el("signup").onclick = function () { sign(true); };
+el("login").onsubmit = function () { sign(); return false; };
 el("send").onsubmit = function () {
   var t = el("text").value.trim().slice(0, 1000);
   if (!t) return false;
@@ -332,10 +320,9 @@ el("send").onsubmit = function () {
   }] }, null, function () { el("text").value = t; draw(); });
   return false;
 };
-// Teclado embutido (no Kindle já vem ligado; o botão "Teclado" liga e desliga).
-var KINDLE = /Kindle|armv7l like Android/i.test(navigator.userAgent);
-var kbOn = KINDLE, target = "user", layer = "abc", upper = false;
-try { if (localStorage.kb) kbOn = localStorage.kb === "1"; } catch (e) {}
+// Teclado embutido: vem ligado; o botão "Teclado" liga e desliga.
+var kbOn = true, target = "user", layer = "abc", upper = false;
+try { if (localStorage.teclado) kbOn = localStorage.teclado === "1"; } catch (e) {}
 var LAYERS = {
   abc: ["q w e r t y u i o p", "a s d f g h j k l ç", "Maj z x c v b n m Apagar", "123 áé , espaço . OK"],
   "123": ["1 2 3 4 5 6 7 8 9 0", "- _ / : ; ( ) $ & @", "? ! ' \" # % * + = Apagar", "abc áé , espaço . OK"],
@@ -387,7 +374,7 @@ el("kb").onclick = function (e) {
   if (LAYERS[k]) { layer = k; upper = false; return keys(); }
   if (k === "OK") {
     if (target === "user") kbGo("pass");
-    else if (target === "pass") sign(false);
+    else if (target === "pass") sign();
     else { el("send").onsubmit(); draw(); }
     return;
   }
@@ -404,7 +391,7 @@ el("pass").onclick = el("pass").onfocus = function () { kbGo("pass"); };
 el("text").onclick = el("text").onfocus = function () { kbGo("text"); };
 el("kbt").onclick = function () {
   kbOn = !kbOn;
-  try { localStorage.kb = kbOn ? "1" : "0"; } catch (e) {}
+  try { localStorage.teclado = kbOn ? "1" : "0"; } catch (e) {}
   kbGo(target);
 };
 keys();
