@@ -48,8 +48,9 @@ var call = null, pc = null, stream = null, callId = null, starting = false, ring
 function el(i) { return document.getElementById(i); }
 function show(i, v) { el(i).style.display = v ? "" : "none"; }
 function info(t) { el("info").textContent = t || ""; }
-try { refresh = localStorage.refresh || ""; me = localStorage.me || ""; } catch (e) {}
-function save() { try { localStorage.refresh = refresh; localStorage.me = me; } catch (e) {} }
+// Sem login automático: apaga qualquer login que tenha ficado salvo no aparelho.
+try { localStorage.removeItem("refresh"); localStorage.removeItem("me"); } catch (e) {}
+function save() {}
 
 function http(method, url, body, type, done) {
   var x = new XMLHttpRequest();
@@ -396,7 +397,6 @@ el("kbt").onclick = function () {
 };
 keys();
 kbGo("user");
-if (refresh) enter();
 </script>
 </body>
 </html>
